@@ -1,0 +1,117 @@
+alias: Wohnzimmer Heizung – Zeitplan + Fenster + Lilly
+description: >
+  Steuert die Wohnzimmer-Heizung nach Zeitplan, pausiert bei offenem Fenster
+  oder wenn Lilly nicht zuhause ist, und nimmt den Betrieb wieder auf,
+  solange der Zeitplan noch aktiv ist.
+mode: restart
+
+trigger:
+  # Re-evaluate whenever any relevant condition changes
+  - platform: state
+    entity_id:
+      - schedule.heizplan_wohnzimmer
+      - binary_sensor.tursensor_balkon
+      - sensor.lilly
+
+variables:
+  # Zeitplan an/aus
+  schedule_on: "{{ is_state('schedule.heizplan_wohnzimmer', 'on') }}"
+
+  # Fensterstatus (off = zu bei den meisten Kontakten)
+  window_closed: "{{ is_state('binary_sensor.tursensor_balkon', 'off') }}"
+
+  # Lilly zuhause? (dein Template liefert 'Zuhause'/'Unterwegs')
+  lilly_home: "{{ is_state('sensor.lilly', 'Zuhause') }}"
+
+  # Gesamtergebnis: Sollten wir heizen?
+  should_heat: "{{ schedule_on and window_closed and lilly_home }}"
+
+  # Solltemperaturen aus Helpers
+  heat_temp: "{{ states('input_number.heat_temperature_wohnzimmer') | float }}"
+  eco_temp: "{{ states('input_number.eco_temperature_wohnzimmer') | float }}"
+
+  # Thermostat + aktueller Sollwert
+  climate_entity: "climate.thermostat_wohnzimmer"
+  current_setpoint: "{{ state_attr(climate_entity, 'temperature') | float(0) }}"
+
+  # Infos zum nächsten Zeitplan-Ereignis (für Log/Debug)
+  next_event: "{{ state_attr('schedule.heizplan_wohnzimmer', 'next_event') }}"
+  next_event_time: "{{ state_attr('schedule.heizplan_wohnzimmer', 'next_event_time') }}"
+
+action:
+  - choose:
+
+      # ─────────────────────────────
+      # FALL 1: Wir SOLLEN heizen
+      # ─────────────────────────────
+      - conditions:
+          - condition: template
+            value_template: "{{ should_heat }}"
+          # Nur wenn wir nicht sowieso schon am Heiz-Sollwert sind
+          - condition: template
+            value_template: "{{ current_setpoint != heat_temp }}"
+        sequence:
+          - service: logbook.log
+            data:
+              name: "Wohnzimmer Heizung"
+              message: >
+                Starte Heizen.
+                Gründe: Zeitplan an={{ schedule_on }},
+                Fenster zu={{ window_closed }},
+                Lilly zuhause={{ lilly_home }}.
+                Setze zuerst 30°C, danach {{ heat_temp }}°C.
+                Nächstes Zeitplan-Ereignis:
+                {{ next_event }} um {{ next_event_time }}.
+              entity_id: "{{ climate_entity }}"
+
+          - alias: Erst auf 30°C stellen, um Ventil zu öffnen
+            service: climate.set_temperature
+            target:
+              entity_id: "{{ climate_entity }}"
+            data:
+              temperature: 30
+              hvac_mode: heat
+
+          - delay:
+              minutes: 2
+
+          - alias: Dann auf eigentliche Heiztemperatur stellen
+            service: climate.set_temperature
+            target:
+              entity_id: "{{ climate_entity }}"
+            data:
+              temperature: "{{ heat_temp }}"
+              hvac_mode: heat
+
+      # ─────────────────────────────
+      # FALL 2: Wir SOLLEN NICHT heizen
+      # (Zeitplan aus ODER Fenster offen ODER Lilly weg)
+      # ─────────────────────────────
+      - conditions:
+          - condition: template
+            value_template: "{{ not should_heat }}"
+          # Nur auf Eco-Soll stellen, wenn wir aktuell am Heiz-Sollwert sind
+          # → manuelle Änderungen werden nicht überschrieben
+          - condition: template
+            value_template: "{{ current_setpoint == heat_temp }}"
+        sequence:
+          - service: logbook.log
+            data:
+              name: "Wohnzimmer Heizung"
+              message: >
+                Heizen stoppen.
+                Gründe: Zeitplan an={{ schedule_on }},
+                Fenster zu={{ window_closed }},
+                Lilly zuhause={{ lilly_home }}.
+                Stelle auf Eco-Temperatur {{ eco_temp }}°C.
+                Nächstes Zeitplan-Ereignis:
+                {{ next_event }} um {{ next_event_time }}.
+              entity_id: "{{ climate_entity }}"
+
+          - alias: Auf Eco-Temperatur stellen
+            service: climate.set_temperature
+            target:
+              entity_id: "{{ climate_entity }}"
+            data:
+              temperature: "{{ eco_temp }}"
+              hvac_mode: heat
